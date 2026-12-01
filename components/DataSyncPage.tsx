@@ -93,6 +93,9 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
   const [statusMsg, setStatusMsg] = useState('');
   const [progress, setProgress] = useState(0);
 
+  // 🌟 خيار الشيت الشامل (Master Sync): إيقاف الغائبين عن الشيت تلقائياً
+  const [isMasterSync, setIsMasterSync] = useState(false);
+
   const [userRole, setUserRole] = useState<string>('');
   const [isAuthChecking, setIsAuthChecking] = useState(true);
 
@@ -196,6 +199,8 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
     const file = input.files?.[0];
     if (!file) return;
 
+    const masterModeSnapshot = isMasterSync;
+
     setLoading(true);
     setProgress(5);
     setStatusMsg('جاري قراءة ملف Excel وتصنيف البيانات... ⏳');
@@ -213,19 +218,26 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         setStatusMsg(`تم قراءة ${rows.length} صف. جاري فحص قاعدة البيانات... 🚀`);
         setProgress(15);
 
-        // جلب الكود + الحالة + الإدارة الحالية في النظام لحماية الموقوفين مسبقاً
+        // جلب الكود الأصلي + الحالة + الإدارة الحالية في النظام
         const existingEmps = await fetchAllRows('employees', 'employee_code, status, department');
-        const existingEmpsMap = new Map<string, { status: any; department: any }>();
+        const existingEmpsMap = new Map<string, { rawCode: any; status: any; department: any }>();
         for (const x of existingEmps) {
           const c = String(x.employee_code || '').trim().replace(/^0+/, '');
-          if (c) existingEmpsMap.set(c, { status: x.status, department: x.department });
+          if (c) {
+            existingEmpsMap.set(c, {
+              rawCode: x.employee_code,
+              status: x.status,
+              department: x.department,
+            });
+          }
         }
 
-        // Map عشان نمنع تكرار نفس الكود جوه الملف (آخر صف يكسب)
         const oldToUpdateGeneral = new Map<number, any>();
         const oldToSetInactive = new Map<number, any>();
         const newEmps = new Map<number, { emp: any; contract: any }>();
         const protectedInSheetSet = new Set<number>();
+        const codesInUploadedSheet = new Set<string>();
+
         let duplicatesInFile = 0;
         let invalidDates = 0;
 
@@ -236,6 +248,9 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           const cleanCode = String(rawCode).trim().replace(/^0+/, '');
           const parsedCodeInt = parseInt(cleanCode, 10);
           if (isNaN(parsedCodeInt)) continue;
+
+          // تسجيل أن الكود موجود في الملف المرفوع (لمقارنة الغائبين في وضع الشيت الشامل)
+          codesInUploadedSheet.add(cleanCode);
 
           const existingEmp = existingEmpsMap.get(cleanCode);
           const isOldEmployee = Boolean(existingEmp);
@@ -252,7 +267,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
               } else {
                 protectedInSheetSet.add(parsedCodeInt);
               }
-              // لا نلمس حالته ولا إدارته ولا سبب/تاريخ إيقافه ولا عقده
               continue;
             }
           }
@@ -294,7 +308,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           const isSalaryStop = jobStr.includes('ايقاف راتب');
           const shouldBeInactive = isTransferDept || isSalaryStop;
 
-          // تتبع التكرار داخل الملف
           const alreadySeen =
             oldToUpdateGeneral.has(parsedCodeInt) ||
             oldToSetInactive.has(parsedCodeInt) ||
@@ -307,7 +320,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           }
 
           if (isOldEmployee) {
-            // 🔒 القدامى النشطون في النظام:
             if (shouldBeInactive) {
               oldToSetInactive.set(parsedCodeInt, {
                 employee_code: parsedCodeInt,
@@ -333,7 +345,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
               }
             }
           } else {
-            // موظف جديد
             const contractEndFormatted =
               contractEndFromSheet || calculateYearMinusOneDay(hiringDateFormatted);
             const status = shouldBeInactive ? 'Inactive' : 'Active';
@@ -367,19 +378,57 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           }
         }
 
+        // 🌟 وضع الشيت الشامل (Master Sync): رصد الموظفين النشطين الغائبين عن الشيت
+        const missingFromMasterList: { employee_code: any; termination_reason: string; termination_date: string }[] = [];
+        if (masterModeSnapshot) {
+          const todayStr = todayLocal();
+          for (const [cleanDbCode, info] of existingEmpsMap.entries()) {
+            const dbStatus = String(info.status || 'Active').trim().toLowerCase();
+            const dbDept = String(info.department || '').trim();
+            const isCurrentlyActive = dbStatus === 'active' && !dbDept.includes('تحويلات');
+
+            if (isCurrentlyActive && !codesInUploadedSheet.has(cleanDbCode)) {
+              const codeKey = isNaN(parseInt(cleanDbCode, 10)) ? info.rawCode : parseInt(cleanDbCode, 10);
+              missingFromMasterList.push({
+                employee_code: codeKey,
+                termination_reason: 'غير مدرج بالشيت الشامل (استقالة / إخلاء طرف)',
+                termination_date: todayStr,
+              });
+            }
+          }
+
+          // صمام أمان قبل الإيقاف الجماعي للغائبين عن الشيت
+          if (missingFromMasterList.length > 0) {
+            const confirmed = window.confirm(
+              `⚠️ تأكيد وضع الشيت الشامل (Master Sync):\n\n` +
+              `تم رصد (${missingFromMasterList.length}) موظف نشط على النظام غير موجودين في ملف الإكسيل المرفوع.\n` +
+              `سيتم تحويلهم تلقائياً إلى (Inactive) وإدارة (تحويلات تحت الاعتماد) مع الحفاظ على نوع وتاريخ عقودهم.\n\n` +
+              `هل أنت متأكد أن هذا الملف هو الشيت الشامل للقوة الفعلية وتريد المتابعة؟`
+            );
+            if (!confirmed) {
+              setStatusMsg('🛑 تم إلغاء عملية المزامنة بناءً على طلبك قبل تعديل أي بيانات.');
+              setProgress(0);
+              input.value = '';
+              setLoading(false);
+              return;
+            }
+          }
+        }
+
         setProgress(30);
 
         const BATCH_SIZE = 300;
         const CONCURRENCY = 15;
 
-        const inactiveList = Array.from(oldToSetInactive.values());
+        const inactiveFromSheetList = Array.from(oldToSetInactive.values());
+        const allToDeactivate = [...inactiveFromSheetList, ...missingFromMasterList];
         const updateList = Array.from(oldToUpdateGeneral.values());
         const newList = Array.from(newEmps.values());
 
-        // 1) إيقاف القدامى المحولين الجدد من الشيت
-        if (inactiveList.length > 0) {
-          setStatusMsg(`جاري إيقاف وتحويل ${inactiveList.length} موظف قديم...`);
-          await runLimited(inactiveList, CONCURRENCY, async (emp) => {
+        // 1) إيقاف القدامى (سواء المحولين داخل الشيت أو الغائبين عن الشيت الشامل)
+        if (allToDeactivate.length > 0) {
+          setStatusMsg(`جاري إيقاف وتحويل ${allToDeactivate.length} موظف قديم...`);
+          await runLimited(allToDeactivate, CONCURRENCY, async (emp) => {
             const { error: empErr } = await supabase
               .from('employees')
               .update({
@@ -408,7 +457,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
 
         setProgress(45);
 
-        // 2) تحديث بيانات القدامى النشطين (جدول employees فقط، جدول contracts مش بيتلمس)
+        // 2) تحديث بيانات القدامى النشطين
         if (updateList.length > 0) {
           let done = 0;
           setStatusMsg(`جاري تحديث بيانات ${updateList.length} موظف قديم...`);
@@ -462,7 +511,10 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         let finalMsg =
           (failedCount === 0 ? 'تمت المزامنة بنجاح 100%! 🎉' : `⚠️ انتهت المزامنة مع ${failedCount} ملاحظة/خطأ`) +
           `\n\n- قدامى نشطون تم تحديث بياناتهم (الإدارة/الوظيفة/الدرجة..): ${updateList.length}` +
-          `\n- قدامى تم إيقافهم من الشيت (مع بقاء نوع وتاريخ العقد كما هما): ${inactiveList.length}` +
+          `\n- قدامى تم إيقافهم بناءً على الشيت (تحويلات / إيقاف راتب): ${inactiveFromSheetList.length}` +
+          (masterModeSnapshot
+            ? `\n- غائبون عن الشيت الشامل تم إيقافهم وتحويلهم تلقائياً: ${missingFromMasterList.length}`
+            : '') +
           `\n- موقوفون مسبقاً بالنظام تم حمايتهم (لم تتغير حالتهم): ${protectedInSheetSet.size}` +
           `\n- موظفين وعقود جديدة تم إنشاؤهم: ${insertedNew} من ${newList.length}`;
         if (duplicatesInFile > 0) finalMsg += `\n- أكواد مكررة داخل الملف (تم اعتماد آخر صف): ${duplicatesInFile}`;
@@ -559,7 +611,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
       `}</style>
 
       <div className="upload-card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '32px', flexWrap: 'wrap', gap: '16px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '24px', flexWrap: 'wrap', gap: '16px' }}>
           <div>
             <h3 style={{ margin: '0 0 8px', fontSize: '22px', color: '#0f172a', fontWeight: '900' }}>
               📊 مركز مزامنة ورفع البيانات (Data Sync Tool) 👑
@@ -577,10 +629,46 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           </button>
         </div>
 
+        {/* 🌟 خيار الشيت الشامل (Master Sync) */}
+        <div
+          style={{
+            background: isMasterSync ? '#fff7ed' : '#f8fafc',
+            border: `1px solid ${isMasterSync ? '#fdba74' : '#e2e8f0'}`,
+            borderRadius: '12px',
+            padding: '14px 18px',
+            marginBottom: '20px',
+            transition: 'all 0.2s ease',
+          }}
+        >
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', cursor: loading ? 'not-allowed' : 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={isMasterSync}
+              disabled={loading}
+              onChange={(e) => setIsMasterSync(e.target.checked)}
+              style={{ marginTop: '3px', width: '16px', height: '16px', accentColor: '#ea580c', cursor: loading ? 'not-allowed' : 'pointer' }}
+            />
+            <div>
+              <div style={{ fontSize: '13px', fontWeight: '900', color: isMasterSync ? '#9a3412' : '#0f172a' }}>
+                وضع الشيت الشامل (Master Sheet): إيقاف أي موظف نشط غير موجود في هذا الملف تلقائياً
+              </div>
+              <div style={{ fontSize: '11.5px', fontWeight: 'bold', color: isMasterSync ? '#c2410c' : '#64748b', marginTop: '4px', lineHeight: '1.5' }}>
+                {isMasterSync
+                  ? '⚠️ مفعّل: أي موظف Active بالنظام وغير موجود في الملف سيتم تحويله إلى (Inactive - تحويلات تحت الاعتماد) بعد رسالتك التأكيدية. لا تستخدم هذا الخيار مع الشيتات الجزئية.'
+                  : 'غير مفعّل (الوضع الآمن الافتراضي): يتم تحديث وإضافة الأسماء الموجودة في الشيت فقط دون المساس بباقي موظفي النظام.'}
+              </div>
+            </div>
+          </label>
+        </div>
+
         <div className="upload-area">
           <div style={{ fontSize: '40px', marginBottom: '16px' }}>📂</div>
           <h4 style={{ margin: '0 0 8px', fontSize: '16px', color: '#0f172a', fontWeight: '800' }}>ارفع ملف الإكسيل المعبأ هنا</h4>
-          <p style={{ margin: '0 0 24px', fontSize: '12px', color: '#64748b', fontWeight: 'bold' }}>يمكنك رفع آلاف الصفوف وسيقوم النظام بتحديث النشطين وحماية قرارات الإيقاف المسبقة تلقائياً</p>
+          <p style={{ margin: '0 0 24px', fontSize: '12px', color: '#64748b', fontWeight: 'bold' }}>
+            {isMasterSync
+              ? 'سيتم مطابقة القوة الفعلية بالكامل (تعيينات + تنقلات + استقالات) مع حماية قرارات الإيقاف المسبقة'
+              : 'يمكنك رفع آلاف الصفوف وسيقوم النظام بتحديث النشطين وحماية قرارات الإيقاف المسبقة تلقائياً'}
+          </p>
 
           <input
             type="file"
@@ -604,7 +692,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
             {loading && <span style={{ color: '#38bdf8', fontFamily: 'monospace' }}>{progress}%</span>}
           </div>
 
-          <div style={{ fontSize: '13px', fontWeight: 'bold', whiteSpace: 'pre-line', color: statusMsg.includes('❌') || statusMsg.includes('⚠️') ? '#fca5a5' : '#6ee7b7', fontFamily: 'monospace', lineHeight: '1.6' }}>
+          <div style={{ fontSize: '13px', fontWeight: 'bold', whiteSpace: 'pre-line', color: statusMsg.includes('❌') || statusMsg.includes('⚠️') || statusMsg.includes('🛑') ? '#fca5a5' : '#6ee7b7', fontFamily: 'monospace', lineHeight: '1.6' }}>
             {statusMsg || 'المنظومة في وضع الاستعداد.. اختر الملف للبدء.'}
           </div>
 
