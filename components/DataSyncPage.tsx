@@ -96,7 +96,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
   const [userRole, setUserRole] = useState<string>('');
   const [isAuthChecking, setIsAuthChecking] = useState(true);
 
-  // ⚠️ ده فحص واجهة فقط. الحماية الحقيقية لازم تكون RLS في Supabase أو API على السيرفر.
   useEffect(() => {
     if (currentUser?.role) {
       setUserRole(currentUser.role);
@@ -127,10 +126,10 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         employee_name: 'أحمد محمد علي',
         department: 'الموارد البشرية',
         job_title: 'أخصائي HR',
-        grad: '9', // ✨ تعديل 1: إضافة عمود الدرجة للقالب
+        grad: '9',
         company: 'المراسم الدولية',
         hiring_date: '2024-01-01',
-        contract_end_date: '', // اختياري: للجدد فقط. لو فاضي = تاريخ التعيين + سنة − يوم
+        contract_end_date: '',
         email: 'ahmed@company.com',
         mobile: '01012345678',
         manager: 'محمود حسن',
@@ -145,7 +144,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         employee_name: 'إبراهيم السيد',
         department: 'تحويلات/تحت الاعتماد',
         job_title: 'ايقاف راتب - اجازة بدون راتب',
-        grad: '7', // ✨ تعديل 1: إضافة عمود الدرجة للقالب
+        grad: '7',
         company: 'المراسم الدولية',
         hiring_date: '2023-05-15',
         contract_end_date: '',
@@ -161,7 +160,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
     ];
 
     const worksheet = XLSX.utils.json_to_sheet(templateData);
-    // ✨ تعديل 2: زيادة عدد الأعمدة ليصبح 16 عمود وضبط عرض عمود الدرجة
     worksheet['!cols'] = [
       { wch: 15 }, { wch: 25 }, { wch: 25 }, { wch: 25 }, { wch: 10 }, { wch: 20 },
       { wch: 15 }, { wch: 18 }, { wch: 25 }, { wch: 15 }, { wch: 20 },
@@ -206,7 +204,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
     reader.onload = async (evt) => {
       const errors: string[] = [];
       try {
-        // بدون cellDates: التاريخ بيجي كرقم serial ونحوله مباشرة (بدون Timezone)
         const wb = XLSX.read(evt.target?.result, { type: 'array' });
         const ws = wb.Sheets[wb.SheetNames[0]];
         const rows: any[] = XLSX.utils.sheet_to_json(ws);
@@ -216,15 +213,19 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         setStatusMsg(`تم قراءة ${rows.length} صف. جاري فحص قاعدة البيانات... 🚀`);
         setProgress(15);
 
-        const existingEmps = await fetchAllRows('employees', 'employee_code');
-        const existingCodesSet = new Set(
-          existingEmps.map((x) => String(x.employee_code || '').trim().replace(/^0+/, ''))
-        );
+        // جلب الكود + الحالة + الإدارة الحالية في النظام لحماية الموقوفين مسبقاً
+        const existingEmps = await fetchAllRows('employees', 'employee_code, status, department');
+        const existingEmpsMap = new Map<string, { status: any; department: any }>();
+        for (const x of existingEmps) {
+          const c = String(x.employee_code || '').trim().replace(/^0+/, '');
+          if (c) existingEmpsMap.set(c, { status: x.status, department: x.department });
+        }
 
         // Map عشان نمنع تكرار نفس الكود جوه الملف (آخر صف يكسب)
         const oldToUpdateGeneral = new Map<number, any>();
         const oldToSetInactive = new Map<number, any>();
         const newEmps = new Map<number, { emp: any; contract: any }>();
+        const protectedInSheetSet = new Set<number>();
         let duplicatesInFile = 0;
         let invalidDates = 0;
 
@@ -236,12 +237,29 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           const parsedCodeInt = parseInt(cleanCode, 10);
           if (isNaN(parsedCodeInt)) continue;
 
+          const existingEmp = existingEmpsMap.get(cleanCode);
+          const isOldEmployee = Boolean(existingEmp);
+
+          // 🔒 حماية الموظف الموقوف مسبقاً على النظام (سابق لشيت المرتبات)
+          if (isOldEmployee) {
+            const dbStatus = String(existingEmp?.status || 'Active').trim().toLowerCase();
+            const dbDept = String(existingEmp?.department || '').trim();
+            const isAlreadyStoppedInDB = dbStatus !== 'active' || dbDept.includes('تحويلات');
+
+            if (isAlreadyStoppedInDB) {
+              if (protectedInSheetSet.has(parsedCodeInt)) {
+                duplicatesInFile++;
+              } else {
+                protectedInSheetSet.add(parsedCodeInt);
+              }
+              // لا نلمس حالته ولا إدارته ولا سبب/تاريخ إيقافه ولا عقده
+              continue;
+            }
+          }
+
           const deptVal = clean(row['department'] || row['الإدارة'] || row['Department']);
           const jobVal = clean(row['job_title'] || row['الوظيفة'] || row['JobTitle']);
-          
-          // ✨ تعديل 3: قراءة عمود الدرجة الوظيفية من الشيت
-          const gradeVal = clean(row['grad'] || row['الدرجة'] || row['Grade'] || row['grade']); 
-          
+          const gradeVal = clean(row['grad'] || row['الدرجة'] || row['Grade'] || row['grade']);
           const nameVal = clean(row['employee_name'] || row['اسم الموظف']);
           const compVal = clean(row['company'] || row['الشركة']);
           const emailVal = clean(row['email'] || row['البريد الإلكتروني']);
@@ -256,7 +274,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           const rawContractEnd = row['contract_end_date'] || row['تاريخ نهاية العقد'];
 
           const birthDateFormatted = parseExcelDate(rawBirth);
-          const hiringDateFormatted = parseExcelDate(rawHiring); // زي ما هو في الشيت
+          const hiringDateFormatted = parseExcelDate(rawHiring);
           const terminationDateFormatted = parseExcelDate(rawTerm);
           const contractEndFromSheet = parseExcelDate(rawContractEnd);
 
@@ -276,8 +294,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           const isSalaryStop = jobStr.includes('ايقاف راتب');
           const shouldBeInactive = isTransferDept || isSalaryStop;
 
-          const isOldEmployee = existingCodesSet.has(cleanCode);
-
           // تتبع التكرار داخل الملف
           const alreadySeen =
             oldToUpdateGeneral.has(parsedCodeInt) ||
@@ -291,7 +307,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           }
 
           if (isOldEmployee) {
-            // 🔒 القدامى: contract_end_date خط أحمر، مش بيتقرأ ولا بيتكتب هنا نهائياً
+            // 🔒 القدامى النشطون في النظام:
             if (shouldBeInactive) {
               oldToSetInactive.set(parsedCodeInt, {
                 employee_code: parsedCodeInt,
@@ -302,10 +318,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
               const updateObj: any = { employee_code: parsedCodeInt };
               if (deptVal !== null) updateObj.department = deptVal;
               if (jobVal !== null) updateObj.job_title = jobVal;
-              
-              // ✨ تعديل 4: تحديث الدرجة للموظف القديم لو الخلية مش فاضية
-              if (gradeVal !== null) updateObj.grad = gradeVal; 
-              
+              if (gradeVal !== null) updateObj.grad = gradeVal;
               if (nameVal !== null) updateObj.employee_name = nameVal;
               if (compVal !== null) updateObj.company = compVal;
               if (emailVal !== null) updateObj.email = emailVal;
@@ -320,8 +333,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
               }
             }
           } else {
-            // موظف جديد: تاريخ التعيين من الشيت زي ما هو.
-            // نهاية العقد: لو متحددة في الشيت ناخدها، غير كده الافتراضي (+سنة −يوم).
+            // موظف جديد
             const contractEndFormatted =
               contractEndFromSheet || calculateYearMinusOneDay(hiringDateFormatted);
             const status = shouldBeInactive ? 'Inactive' : 'Active';
@@ -332,10 +344,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
                 employee_name: nameVal || 'غير مسجل',
                 department: deptVal,
                 job_title: jobVal,
-                
-                // ✨ تعديل 5: إضافة الدرجة للموظف الجديد
-                grad: gradeVal, 
-                
+                grad: gradeVal,
                 company: compVal,
                 hiring_date: hiringDateFormatted,
                 status,
@@ -344,7 +353,6 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
                 manager: managerVal,
                 national_id: natIdVal,
                 birth_date: birthDateFormatted,
-                // سبب/تاريخ الإنهاء بس للي Inactive
                 termination_date: shouldBeInactive ? terminationDateFormatted || todayLocal() : terminationDateFormatted,
                 termination_reason: shouldBeInactive ? termReasonRaw || 'ايقاف راتب / تحويلات' : termReasonRaw,
               },
@@ -368,7 +376,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         const updateList = Array.from(oldToUpdateGeneral.values());
         const newList = Array.from(newEmps.values());
 
-        // 1) إيقاف القدامى المحولين
+        // 1) إيقاف القدامى المحولين الجدد من الشيت
         if (inactiveList.length > 0) {
           setStatusMsg(`جاري إيقاف وتحويل ${inactiveList.length} موظف قديم...`);
           await runLimited(inactiveList, CONCURRENCY, async (emp) => {
@@ -386,12 +394,11 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
               return;
             }
 
-            // 🔒 contract_end_date مش بيتلمس: بنغير الحالة والنوع بس
+            // 🔒 لا يتم المساس بـ contract_type ولا بـ contract_end_date نهائياً: نغير الحالة فقط
             const { error: conErr } = await supabase
               .from('contracts')
               .update({
                 status: 'Inactive',
-                contract_type: emp.termination_reason,
               })
               .eq('employee_code', emp.employee_code)
               .eq('status', 'Active');
@@ -401,7 +408,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
 
         setProgress(45);
 
-        // 2) تحديث بيانات القدامى (جدول employees فقط، جدول contracts مش بيتلمس)
+        // 2) تحديث بيانات القدامى النشطين (جدول employees فقط، جدول contracts مش بيتلمس)
         if (updateList.length > 0) {
           let done = 0;
           setStatusMsg(`جاري تحديث بيانات ${updateList.length} موظف قديم...`);
@@ -418,7 +425,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
           });
         }
 
-        // 3) إضافة الجدد مع عقودهم (لو العقود فشلت بنرجع الموظفين اللي اتضافوا في نفس الدفعة)
+        // 3) إضافة الجدد مع عقودهم
         let insertedNew = 0;
         if (newList.length > 0) {
           setStatusMsg(`جاري إضافة ${newList.length} موظف جديد بعقودهم...`);
@@ -454,8 +461,9 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         const failedCount = errors.length;
         let finalMsg =
           (failedCount === 0 ? 'تمت المزامنة بنجاح 100%! 🎉' : `⚠️ انتهت المزامنة مع ${failedCount} ملاحظة/خطأ`) +
-          `\n\n- قدامى تم تحديث بياناتهم الشخصية/الوظيفية: ${updateList.length}` +
-          `\n- قدامى تم إيقافهم وتحديث عقودهم (بدون المساس بتاريخ نهاية العقد): ${inactiveList.length}` +
+          `\n\n- قدامى نشطون تم تحديث بياناتهم (الإدارة/الوظيفة/الدرجة..): ${updateList.length}` +
+          `\n- قدامى تم إيقافهم من الشيت (مع بقاء نوع وتاريخ العقد كما هما): ${inactiveList.length}` +
+          `\n- موقوفون مسبقاً بالنظام تم حمايتهم (لم تتغير حالتهم): ${protectedInSheetSet.size}` +
           `\n- موظفين وعقود جديدة تم إنشاؤهم: ${insertedNew} من ${newList.length}`;
         if (duplicatesInFile > 0) finalMsg += `\n- أكواد مكررة داخل الملف (تم اعتماد آخر صف): ${duplicatesInFile}`;
         if (invalidDates > 0) finalMsg += `\n- صفوف بها تواريخ غير صالحة: ${invalidDates}`;
@@ -557,7 +565,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
               📊 مركز مزامنة ورفع البيانات (Data Sync Tool) 👑
             </h3>
             <p style={{ margin: 0, fontSize: '13px', color: '#64748b', fontWeight: 'bold', lineHeight: '1.6' }}>
-              تحديث شامل وآمن.
+              تحديث شامل وآمن مع حماية الموظفين الموقوفين مسبقاً على النظام وعدم تغيير أنواع أو تواريخ عقود القدامى.
             </p>
           </div>
 
@@ -572,7 +580,7 @@ export default function DataSyncPage({ currentUser }: DataSyncProps) {
         <div className="upload-area">
           <div style={{ fontSize: '40px', marginBottom: '16px' }}>📂</div>
           <h4 style={{ margin: '0 0 8px', fontSize: '16px', color: '#0f172a', fontWeight: '800' }}>ارفع ملف الإكسيل المعبأ هنا</h4>
-          <p style={{ margin: '0 0 24px', fontSize: '12px', color: '#64748b', fontWeight: 'bold' }}>يمكنك رفع آلاف الصفوف وسيقوم النظام بتحديث الموظفين وإيقاف المحولين تلقائياً</p>
+          <p style={{ margin: '0 0 24px', fontSize: '12px', color: '#64748b', fontWeight: 'bold' }}>يمكنك رفع آلاف الصفوف وسيقوم النظام بتحديث النشطين وحماية قرارات الإيقاف المسبقة تلقائياً</p>
 
           <input
             type="file"
