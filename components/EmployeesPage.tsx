@@ -8,9 +8,8 @@ import { useAppData } from '@/lib/DataContext';
 /* ================================================================== */
 /*  الأنواع والثوابت والدوال المساعدة                                      */
 /* ================================================================== */
-// كل ما يخص شكل بيانات الموظف + الثوابت + الدوال المساعدة في مكان واحد.
 
-/** اسم عمود الدرجة في جدول employees بقاعدة البيانات. غيّره هنا فقط لو الاسم عندك مختلف (مثلاً 'grade'). */
+/** اسم عمود الدرجة في جدول employees بقاعدة البيانات. */
 const GRADE_COLUMN = 'grad';
 
 const PERMANENT = 'دائم';
@@ -25,9 +24,15 @@ const STANDARD_CONTRACT_TYPES = [
 ] as const;
 
 const TERMINATION_REASONS = [
-  'انتهاء عقد', 'إنهاء تعاقد', 'استقالة', 'إنهاء خدمات',
-  'بلوغ سن', 'انقطاع عن العمل', 'نقل شركة شقيقة',
-  'عدم اجتياز فترة الاختبار', 'أجازة بدون راتب',
+  'أجازة بدون راتب',
+  'استقالة',
+  'انتهاء عقد',
+  'إنهاء تعاقد',
+  'إنهاء خدمات',
+  'بلوغ سن',
+  'انقطاع عن العمل',
+  'نقل شركة شقيقة',
+  'عدم اجتياز فترة الاختبار',
 ] as const;
 
 const AGE_RANGES = {
@@ -37,6 +42,33 @@ const AGE_RANGES = {
   under_30: { label: 'أقل من 30', test: (a: number) => a < 30 },
 } as const;
 type AgeRangeKey = keyof typeof AGE_RANGES;
+
+/** قراءة اسم المستخدم الحالي لتسجيله في سجل المراقبة audit_logs */
+const getActiveUserName = (): string => {
+  if (typeof window === 'undefined') return 'مدير النظام';
+  try {
+    const raw = localStorage.getItem('session_user');
+    if (!raw) return 'مدير النظام';
+    const parsed = JSON.parse(raw);
+    return parsed.employee_name || parsed.username || parsed.name || 'مدير النظام';
+  } catch {
+    return 'مدير النظام';
+  }
+};
+
+const writeAuditLog = async (actionType: string, details: string) => {
+  try {
+    await supabase.from('audit_logs').insert([
+      {
+        action_type: actionType,
+        details,
+        user_name: getActiveUserName(),
+      },
+    ]);
+  } catch (e) {
+    console.error('Audit log error:', e);
+  }
+};
 
 /* ------------------------------------------------------------------ */
 /*  نموذج الموظف بعد التنظيف (Normalized)                                */
@@ -62,16 +94,18 @@ interface Employee {
   mobile: string;
   manager: string;
   terminationReason: string;
+  terminationDate: string;
   // مشتقات محسوبة مرة واحدة
   age: number | null;
-  isInactive: boolean;
+  isTransferHold: boolean; // في تحويلات تحت الاعتماد أو له سبب تحويل
+  isFinalInactive: boolean; // منتهي الخدمة نهائياً (status !== Active)
+  isInactive: boolean; // إما تحت التحويل أو منتهي نهائياً
   isFixedTerm: boolean;
   isMissingData: boolean;
 }
 
 type Raw = Record<string, any>;
 
-/** يقرأ أول مفتاح موجود من الصف الخام (يدعم الأسماء القديمة PascalCase). */
 const pick = (raw: Raw, ...keys: string[]): string => {
   for (const k of keys) {
     if (raw[k] !== undefined && raw[k] !== null) return String(raw[k]).trim();
@@ -86,14 +120,11 @@ const toISODate = (d: Date) => {
   return `${y}-${m}-${day}`;
 };
 
-/** سنة ناقص يوم من تاريخ البداية (للعقود المحددة). بتستخدم UTC عشان ما يحصلش فرق يوم بسبب التوقيت. */
 const addYearMinusDay = (start?: string | null): string => {
   if (!start) return '';
-  const d = new Date(start);
-  if (isNaN(d.getTime())) return '';
-  d.setUTCFullYear(d.getUTCFullYear() + 1);
-  d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().split('T')[0];
+  const [y, m, d] = start.split('-').map(Number);
+  if (!y || !m || !d) return '';
+  return new Date(Date.UTC(y + 1, m - 1, d - 1)).toISOString().split('T')[0];
 };
 
 const calcAge = (rawAge: string, birthDate: string, nationalId: string): number | null => {
@@ -128,6 +159,11 @@ const normalizeEmployee = (raw: Raw): Employee => {
   const department = pick(raw, 'department', 'Department');
   const status = pick(raw, 'status', 'Status') || 'Active';
   const contractType = pick(raw, 'contract_type', 'ContractType');
+  const terminationReason = pick(raw, 'termination_reason', 'TerminationReason');
+  const terminationDate = pick(raw, 'termination_date', 'TerminationDate');
+
+  const isFinalInactive = status.toLowerCase() !== 'active';
+  const isTransferHold = department.includes('تحويلات') || Boolean(terminationReason);
 
   return {
     id: raw.id ?? null,
@@ -148,9 +184,12 @@ const normalizeEmployee = (raw: Raw): Employee => {
     email: pick(raw, 'email', 'Email'),
     mobile,
     manager: pick(raw, 'manager', 'Manager'),
-    terminationReason: pick(raw, 'termination_reason', 'TerminationReason'),
+    terminationReason,
+    terminationDate,
     age: calcAge(pick(raw, 'age', 'Age'), birthDate, nationalId),
-    isInactive: department.includes('تحويلات') || status.toLowerCase() !== 'active',
+    isTransferHold,
+    isFinalInactive,
+    isInactive: isTransferHold || isFinalInactive,
     isFixedTerm: contractType.includes('محدد'),
     isMissingData: !nationalId || !mobile,
   };
@@ -160,19 +199,20 @@ const normalizeEmployee = (raw: Raw): Employee => {
 /*  فلاتر الكروت                                                        */
 /* ------------------------------------------------------------------ */
 
-type CardKey = 'ALL_ACTIVE' | 'NEW_JOINERS' | 'FIXED' | 'PERM' | 'ABOVE_AGE' | 'MISSING_DATA';
+type CardKey = 'ALL_ACTIVE' | 'NEW_JOINERS' | 'FIXED' | 'PERM' | 'ABOVE_AGE' | 'MISSING_DATA' | 'TRANSFERS';
 
 const CARD_PREDICATES: Record<CardKey, (e: Employee, year: number) => boolean> = {
-  ALL_ACTIVE: () => true,
+  ALL_ACTIVE: (e) => !e.isInactive,
   NEW_JOINERS: (e, year) => {
-    if (!e.hiringDate) return false;
+    if (e.isInactive || !e.hiringDate) return false;
     const d = new Date(e.hiringDate);
     return !isNaN(d.getTime()) && d.getFullYear() === year;
   },
-  FIXED: (e) => e.isFixedTerm,
-  PERM: (e) => e.contractType === PERMANENT,
-  ABOVE_AGE: (e) => e.contractType.includes('فوق السن') || (e.age !== null && e.age >= ABOVE_AGE_THRESHOLD),
-  MISSING_DATA: (e) => e.isMissingData,
+  FIXED: (e) => !e.isInactive && e.isFixedTerm,
+  PERM: (e) => !e.isInactive && e.contractType === PERMANENT,
+  ABOVE_AGE: (e) => !e.isInactive && (e.contractType.includes('فوق السن') || (e.age !== null && e.age >= ABOVE_AGE_THRESHOLD)),
+  MISSING_DATA: (e) => !e.isInactive && e.isMissingData,
+  TRANSFERS: (e) => e.isInactive,
 };
 
 /* ------------------------------------------------------------------ */
@@ -193,11 +233,23 @@ const EMPTY_DRAFT: EmployeeDraft = {
 };
 
 const toDraft = (e: Employee): EmployeeDraft => ({
-  code: e.code, name: e.name, nationalId: e.nationalId, birthDate: e.birthDate,
-  department: e.department, company: e.company, jobTitle: e.jobTitle, grade: e.grade,
-  hiringDate: e.hiringDate, contractType: e.contractType || STANDARD_CONTRACT_TYPES[0],
-  contractEndDate: e.contractEndDate, status: e.status, email: e.email,
-  mobile: e.mobile, manager: e.manager,
+  code: e.code,
+  name: e.name,
+  nationalId: e.nationalId,
+  birthDate: e.birthDate,
+  department: e.department,
+  company: e.company,
+  jobTitle: e.jobTitle,
+  grade: e.grade,
+  hiringDate: e.hiringDate,
+  contractType: (STANDARD_CONTRACT_TYPES as readonly string[]).includes(e.contractType)
+    ? e.contractType
+    : e.contractType || STANDARD_CONTRACT_TYPES[0],
+  contractEndDate: e.contractEndDate,
+  status: e.status,
+  email: e.email,
+  mobile: e.mobile,
+  manager: e.manager,
 });
 
 const buildEmployeeRow = (d: EmployeeDraft) => ({
@@ -216,7 +268,6 @@ const buildEmployeeRow = (d: EmployeeDraft) => ({
   manager: d.manager.trim(),
 });
 
-/** نهاية العقد: دائم = لا يوجد، محدد بدون تاريخ = سنة ناقص يوم من التعيين. */
 const resolveContractEnd = (d: EmployeeDraft): string | null => {
   if (d.contractType === PERMANENT) return null;
   if (d.contractEndDate) return d.contractEndDate;
@@ -252,6 +303,8 @@ const EMP_CSS = `
   --amber-soft: #fef3c7;
   --rose: #be123c;
   --rose-soft: #ffe9ed;
+  --purple: #6d28d9;
+  --purple-soft: #f3e8ff;
   --radius: 12px;
 
   direction: rtl;
@@ -309,8 +362,8 @@ const EMP_CSS = `
   grid-template-columns: repeat(2, 1fr);
   gap: 12px;
 }
-@media (min-width: 768px) { .emp-kpiGrid { grid-template-columns: repeat(3, 1fr); } }
-@media (min-width: 1280px) { .emp-kpiGrid { grid-template-columns: repeat(6, 1fr); } }
+@media (min-width: 768px) { .emp-kpiGrid { grid-template-columns: repeat(4, 1fr); } }
+@media (min-width: 1280px) { .emp-kpiGrid { grid-template-columns: repeat(7, 1fr); } }
 
 .emp-kpi {
   --accent: var(--brand);
@@ -411,11 +464,13 @@ const EMP_CSS = `
 .emp-sortIdle { opacity: 0.3; margin-inline-start: 4px; }
 .emp-table td { padding: 10px 12px; border-bottom: 1px solid #f0f3f6; }
 .emp-table tbody tr:hover { background: #fafbfc; }
-.emp-rowInactive { background: #fff7f8; }
+.emp-rowInactive { background: #fffbeb; }
+.emp-rowFinalInactive { background: #fff1f2; }
 .emp-rowSelected { background: var(--brand-soft); }
 .emp-mono { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; }
 .emp-code { font-weight: 800; color: var(--brand); }
-.emp-codeInactive { color: var(--rose); }
+.emp-codeInactive { color: var(--amber); }
+.emp-codeFinalInactive { color: var(--rose); }
 .emp-nameCell { font-weight: 700; display: flex; align-items: center; gap: 6px; }
 .emp-muted { color: var(--muted); }
 .emp-cellActions { display: flex; gap: 6px; justify-content: center; }
@@ -434,6 +489,7 @@ const EMP_CSS = `
 .emp-badgeGreen { background: var(--green-soft); color: var(--green); border-color: #bde5c9; }
 .emp-badgeAmber { background: var(--amber-soft); color: var(--amber); border-color: #f6dc8a; }
 .emp-badgeRed { background: var(--rose-soft); color: var(--rose); border-color: #f8c2cd; }
+.emp-badgePurple { background: var(--purple-soft); color: var(--purple); border-color: #ddd6fe; }
 .emp-badgeMedical { background: #15803d; color: #fff; border-color: #15803d; font-weight: 800; padding: 3px 10px; }
 .emp-badgeGray { background: #f1f4f7; color: #334155; border-color: var(--line); }
 
@@ -468,8 +524,8 @@ const EMP_CSS = `
 .emp-modalTitle { margin: 0; font-size: 17px; font-weight: 800; }
 .emp-modalFoot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 .emp-form { display: flex; flex-direction: column; gap: 14px; }
-.emp-notice { background: var(--brand-soft); color: #0b5f58; border-radius: 10px; padding: 12px; font-size: 12.5px; }
-.emp-noticeDanger { background: var(--rose-soft); color: var(--rose); }
+.emp-notice { background: var(--brand-soft); color: #0b5f58; border-radius: 10px; padding: 12px; font-size: 12.5px; line-height: 1.6; }
+.emp-noticeDanger { background: var(--amber-soft); color: var(--amber); border: 1px solid #fde68a; }
 
 .emp-section {
   background: #f8fafb;
@@ -524,7 +580,6 @@ const EMP_CSS = `
 @media (prefers-reduced-motion: reduce) {
   .emp-page * { transition: none !important; }
 }
-
 `;
 
 /* ================================================================== */
@@ -534,12 +589,13 @@ const EMP_CSS = `
 interface KpiConfig { key: CardKey; label: string; icon: string; accent: string; soft: string; hint: (pct: string) => string }
 
 const KPI_CARDS: KpiConfig[] = [
-  { key: 'ALL_ACTIVE', label: 'إجمالي الموظفين', icon: '👥', accent: '#0f766e', soft: '#e6f4f1', hint: () => 'القوة الفعالة' },
+  { key: 'ALL_ACTIVE', label: 'إجمالي الفعالين', icon: '👥', accent: '#0f766e', soft: '#e6f4f1', hint: () => 'القوة الفعالة بالعمل' },
   { key: 'NEW_JOINERS', label: 'تعيينات العام', icon: '🌱', accent: '#15803d', soft: '#e6f6ec', hint: (p) => `${p}% من القوة` },
   { key: 'FIXED', label: 'عقود محددة المدة', icon: '📂', accent: '#1d4ed8', soft: '#e8effe', hint: (p) => `${p}% من القوة` },
   { key: 'PERM', label: 'عقود دائمة', icon: '🛡️', accent: '#0e7490', soft: '#e3f4f8', hint: (p) => `${p}% من القوة` },
   { key: 'ABOVE_AGE', label: `فوق السن (${ABOVE_AGE_THRESHOLD}+)`, icon: '💼', accent: '#b45309', soft: '#fef3c7', hint: (p) => `${p}% من القوة` },
   { key: 'MISSING_DATA', label: 'بيانات ناقصة', icon: '⚠️', accent: '#be123c', soft: '#ffe9ed', hint: () => 'اضغط للاستكمال' },
+  { key: 'TRANSFERS', label: 'تحويلات / تحت الإجراء', icon: '⏸️', accent: '#6d28d9', soft: '#f3e8ff', hint: () => 'يدخلون بالتجديدات' },
 ];
 
 type SortKey = keyof Employee;
@@ -569,14 +625,38 @@ const AgeBadge = ({ age }: { age: number | null }) => {
 interface Column { key: SortKey | null; label: string; render: (e: Employee) => ReactNode }
 
 const COLUMNS: Column[] = [
-  { key: 'code', label: 'الكود', render: (e) => <span className={cx('emp-mono', 'emp-code', e.isInactive && 'emp-codeInactive')}>{e.code}</span> },
+  {
+    key: 'code',
+    label: 'الكود',
+    render: (e) => (
+      <span
+        className={cx(
+          'emp-mono',
+          'emp-code',
+          e.isTransferHold && !e.isFinalInactive && 'emp-codeInactive',
+          e.isFinalInactive && 'emp-codeFinalInactive'
+        )}
+      >
+        {e.code}
+      </span>
+    ),
+  },
   {
     key: 'name', label: 'الاسم',
     render: (e) => (
       <span className={'emp-nameCell'}>
         {e.name}
         {e.isMissingData && <span title="ناقص الرقم القومي أو الموبايل">⚠️</span>}
-        {e.isInactive && <span className={cx('emp-badge', 'emp-badgeRed')}>{e.terminationReason || 'محول / موقوف'}</span>}
+        {e.isTransferHold && !e.isFinalInactive && (
+          <span className={cx('emp-badge', 'emp-badgePurple')} title="تحت الإجراء ويظهر في التجديدات">
+            ⏸️ {e.terminationReason || 'تحويلات تحت الاعتماد'}
+          </span>
+        )}
+        {e.isFinalInactive && (
+          <span className={cx('emp-badge', 'emp-badgeRed')} title="منتهي الخدمة نهائياً (مستبعد من التجديدات)">
+            🛑 منتهي: {e.terminationReason || 'غير نشط'}
+          </span>
+        )}
       </span>
     ),
   },
@@ -624,7 +704,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 /* ================================================================== */
-/*  نافذة الإضافة / التعديل (نفس النموذج للاتنين)                           */
+/*  نافذة الإضافة / التعديل                                              */
 /* ================================================================== */
 
 interface FormModalProps {
@@ -640,6 +720,12 @@ function EmployeeFormModal({ mode, initial, busy, grades, onSubmit, onClose }: F
   const [d, setD] = useState<EmployeeDraft>(initial);
   const set = <K extends keyof EmployeeDraft>(key: K, value: EmployeeDraft[K]) => setD((p) => ({ ...p, [key]: value }));
   const isPerm = d.contractType === PERMANENT;
+
+  const contractTypeOptions = useMemo(() => {
+    const base = [...STANDARD_CONTRACT_TYPES] as string[];
+    if (d.contractType && !base.includes(d.contractType)) base.unshift(d.contractType);
+    return base;
+  }, [d.contractType]);
 
   const text = (key: keyof EmployeeDraft, label: string, opts: { required?: boolean; type?: string; disabled?: boolean; list?: string } = {}) => (
     <Field label={opts.required ? `${label} *` : label}>
@@ -684,17 +770,17 @@ function EmployeeFormModal({ mode, initial, busy, grades, onSubmit, onClose }: F
             {text('hiringDate', 'تاريخ التعيين', { type: 'date' })}
             <Field label="نوع العقد">
               <select className={'emp-select'} value={d.contractType} onChange={(e) => set('contractType', e.target.value)}>
-                {STANDARD_CONTRACT_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                {contractTypeOptions.map((t) => <option key={t} value={t}>{t}</option>)}
               </select>
             </Field>
             <Field label={isPerm ? 'نهاية العقد (غير مطلوبة)' : 'نهاية العقد (تُحسب تلقائياً لو تُركت فارغة)'}>
               <input className={'emp-input'} type="date" disabled={isPerm} value={isPerm ? '' : d.contractEndDate} onChange={(e) => set('contractEndDate', e.target.value)} />
             </Field>
             {mode === 'edit' && (
-              <Field label="حالة الموظف">
+              <Field label="حالة القيد بالنظام">
                 <select className={'emp-select'} value={d.status} onChange={(e) => set('status', e.target.value)}>
-                  <option value="Active">نشط (Active)</option>
-                  <option value="Inactive">منتهي الخدمة (Inactive)</option>
+                  <option value="Active">ساري بالنظام / يدخل في التجديدات (Active)</option>
+                  <option value="Inactive">إنهاء خدمة نهائي / مستبعد من التجديدات (Inactive)</option>
                 </select>
               </Field>
             )}
@@ -754,7 +840,6 @@ export default function EmployeesPage() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  /** ينفذ عملية على قاعدة البيانات مع إدارة حالة التحميل والتنبيهات. يرجع true عند النجاح. */
   const run = useCallback(async (action: () => Promise<string>) => {
     setBusy(true);
     try {
@@ -771,7 +856,7 @@ export default function EmployeesPage() {
   }, [refresh]);
 
   /* ---------- القوائم ---------- */
-  const unique = (pick: (e: Employee) => string): string[] => Array.from(new Set<string>(employees.map(pick).filter(Boolean)));
+  const unique = (pickFn: (e: Employee) => string): string[] => Array.from(new Set<string>(employees.map(pickFn).filter(Boolean)));
   const departments = useMemo(() => unique((e) => e.department), [employees]);
   const companies = useMemo(() => unique((e) => e.company), [employees]);
   const grades = useMemo(() => unique((e) => e.grade), [employees]);
@@ -781,7 +866,12 @@ export default function EmployeesPage() {
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
     return employees.filter((e) => {
-      if (term && !(e.code.toLowerCase().includes(term) || e.name.toLowerCase().includes(term) || e.department.toLowerCase().includes(term))) return false;
+      if (term && !(
+        e.code.toLowerCase().includes(term) ||
+        e.name.toLowerCase().includes(term) ||
+        e.department.toLowerCase().includes(term) ||
+        e.terminationReason.toLowerCase().includes(term)
+      )) return false;
       if (dept && !e.department.toLowerCase().includes(dept.toLowerCase())) return false;
       if (company && !e.company.toLowerCase().includes(company.toLowerCase())) return false;
       if (contractType && !e.contractType.includes(contractType)) return false;
@@ -794,21 +884,22 @@ export default function EmployeesPage() {
   const year = new Date().getFullYear();
 
   const kpi = useMemo(() => {
-    const active = filtered.filter((e) => !e.isInactive);
-    const total = active.length;
+    const activeTotal = filtered.filter((e) => !e.isInactive).length;
     const counts = {} as Record<CardKey, number>;
     (Object.keys(CARD_PREDICATES) as CardKey[]).forEach((k) => {
-      counts[k] = k === 'ALL_ACTIVE' ? total : active.filter((e) => CARD_PREDICATES[k](e, year)).length;
+      counts[k] = filtered.filter((e) => CARD_PREDICATES[k](e, year)).length;
     });
-    const pct = (n: number) => (total > 0 ? ((n / total) * 100).toFixed(1) : '0');
+    const pct = (n: number) => (activeTotal > 0 ? ((n / activeTotal) * 100).toFixed(1) : '0');
     return { counts, pct };
   }, [filtered, year]);
 
   const rows = useMemo(() => {
     const explicitSearch = search.trim() !== '' || dept.includes('تحويلات');
     const list = filtered.filter((e) => {
+      if (activeCard) return CARD_PREDICATES[activeCard](e, year);
+      // لو لم يحدد أي كارت، نعرض الكل عند البحث، أو الفعالين فقط افتراضياً
       if (e.isInactive && !explicitSearch) return false;
-      return activeCard ? CARD_PREDICATES[activeCard](e, year) : true;
+      return true;
     });
 
     const sign = sortDir === 'asc' ? 1 : -1;
@@ -844,10 +935,11 @@ export default function EmployeesPage() {
 
       const { error: conErr } = await supabase.from('contracts').insert([buildContractRow(d)]);
       if (conErr) {
-        // نتراجع عن الموظف حتى ما يفضلش سجل بدون عقد
         await supabase.from('employees').delete().eq('employee_code', d.code.trim());
         throw new Error('تعذر إنشاء العقد، تم إلغاء الإضافة: ' + conErr.message);
       }
+
+      await writeAuditLog('إضافة موظف', `إضافة الموظف [${d.name}] بالكود (${d.code})`);
       return `تمت إضافة الموظف ${d.name} وعقده.`;
     }).then((ok) => ok && closeModal());
 
@@ -873,34 +965,62 @@ export default function EmployeesPage() {
           : await supabase.from('contracts').insert([contractRow]);
         if (error) throw new Error('تعذر حفظ العقد: ' + error.message);
       }
+
+      await writeAuditLog('تعديل موظف', `تحديث بيانات الموظف [${d.name}] كود (${code})`);
       return 'تم حفظ التعديلات.';
     }).then((ok) => ok && closeModal());
 
+  /**
+   * 🌟 التحويل / الإيقاف تحت الإجراء:
+   * - ينقل الموظف إلى إدارة "تحويلات تحت الاعتماد" ويسجل السبب والتاريخ.
+   * - يترك status = 'Active' ولا يمس جدول contracts نهائياً (يبقى نوع العقد وتاريخ نهايته وحالته Active)
+   *   لكي يظهر معك في التجديدات والتنبيهات إلى أن يُتخذ قرار نهائي بشأنه.
+   * - محمي تلقائياً في أداة المزامنة (DataSyncPage) لأن إدارته تحتوي على "تحويلات".
+   */
   const terminateEmployee = (emp: Employee, reason: string, date: string) =>
     run(async () => {
-      const { error: empErr } = await supabase.from('employees')
-        .update({ department: TRANSFER_DEPARTMENT, status: 'Inactive', termination_reason: reason, termination_date: date })
+      const { error: empErr } = await supabase
+        .from('employees')
+        .update({
+          department: TRANSFER_DEPARTMENT,
+          status: 'Active',
+          termination_reason: reason,
+          termination_date: date,
+        })
         .eq('employee_code', emp.code);
       if (empErr) throw empErr;
 
-      const { error: conErr } = await supabase.from('contracts')
-        .update({ status: 'Inactive', contract_end_date: date, contract_type: reason })
+      // نتأكد فقط أن العقد الحالي في حالة Active دون أي تعديل على contract_type أو contract_end_date
+      await supabase
+        .from('contracts')
+        .update({ status: 'Active' })
         .eq('employee_code', emp.code);
-      if (conErr) throw conErr;
 
-      return `تم تحويل ${emp.name} (${reason}).`;
+      await writeAuditLog(
+        'تحويل تحت الإجراء',
+        `تحويل الموظف [${emp.name}] كود (${emp.code}) إلى (${TRANSFER_DEPARTMENT}) لسبب: ${reason} — مع الإبقاء على نوع وتاريخ نهاية العقد لدخوله بالتجديدات`
+      );
+
+      return `تم تحويل ${emp.name} (${reason}) مع الاحتفاظ بنوع وتاريخ عقده للتجديدات.`;
     }).then((ok) => ok && closeModal());
 
   const reactivateEmployee = (emp: Employee, newDept: string, newCompany: string) =>
     run(async () => {
       const { error } = await supabase.from('employees')
-        .update({ department: newDept, company: newCompany || emp.company, status: 'Active', termination_reason: null, termination_date: null })
+        .update({
+          department: newDept,
+          company: newCompany || emp.company,
+          status: 'Active',
+          termination_reason: null,
+          termination_date: null,
+        })
         .eq('employee_code', emp.code);
       if (error) throw error;
 
       const { error: conErr } = await supabase.from('contracts').update({ status: 'Active' }).eq('employee_code', emp.code);
       if (conErr) throw conErr;
 
+      await writeAuditLog('إعادة تفعيل موظف', `إعادة تفعيل [${emp.name}] كود (${emp.code}) في إدارة (${newDept})`);
       return `تمت إعادة تفعيل ${emp.name} في إدارة ${newDept}.`;
     }).then((ok) => ok && closeModal());
 
@@ -913,6 +1033,7 @@ export default function EmployeesPage() {
       const { error } = await supabase.from('employees').update(payload).in('employee_code', selected);
       if (error) throw error;
       const count = selected.length;
+      await writeAuditLog('نقل مجمع', `نقل عدد (${count}) موظف إلى ${newDept || ''} ${newCompany || ''}`);
       setSelected([]);
       return `تم نقل ${count} موظف.`;
     }).then((ok) => ok && closeModal());
@@ -925,12 +1046,12 @@ export default function EmployeesPage() {
       const { error } = await supabase.from('employees').delete().in('employee_code', selected);
       if (error) throw error;
       const count = selected.length;
+      await writeAuditLog('حذف موظفين', `حذف نهائي لعدد (${count}) موظف بالأكواد: ${selected.slice(0, 10).join(', ')}`);
       setSelected([]);
       return `تم حذف ${count} موظف.`;
     });
   };
 
-  /** يحذف النسخ المكررة بالـ id فقط ويحتفظ بأفضل سجل لكل كود، بدون حذف وإعادة إدخال. */
   const cleanDuplicates = () => {
     if (window.prompt('سيتم حذف السجلات المكررة (نفس الكود) والإبقاء على الأكمل والأنشط.\nاكتب كلمة "تأكيد" للمتابعة:') !== 'تأكيد') return;
 
@@ -955,6 +1076,7 @@ export default function EmployeesPage() {
 
       const { error } = await supabase.from('employees').delete().in('id', toDelete);
       if (error) throw error;
+      await writeAuditLog('تنظيف التكرارات', `تم حذف (${toDelete.length}) سجل موظف مكرر`);
       return `تم حذف ${toDelete.length} سجل مكرر.`;
     });
   };
@@ -967,6 +1089,7 @@ export default function EmployeesPage() {
       'الاسم': e.name,
       'الوظيفة': e.jobTitle,
       'الإدارة': e.department,
+      'حالة التحويل / السبب': e.terminationReason || 'نشط بالعمل',
       'الدرجة': e.grade,
       'الفئة الطبية': e.medicalCategory,
       'السن': e.age ?? '',
@@ -988,13 +1111,13 @@ export default function EmployeesPage() {
       <style>{EMP_CSS}</style>
       <header className={'emp-header'}>
         <div>
-          <h1 className={'emp-title'}>سجل الموظفين الفعالين</h1>
-          <p className={'emp-subtitle'}>إدارة بيانات وعقود قوة العمل بالشركة والشركات الشقيقة</p>
+          <h1 className={'emp-title'}>سجل الموظفين الفعالين والتحويلات</h1>
+          <p className={'emp-subtitle'}>إدارة بيانات وعقود قوة العمل بالشركة وحالات الإيقاف تحت الإجراء</p>
         </div>
         <div className={'emp-actions'}>
           <button className={'emp-btn'} onClick={cleanDuplicates} disabled={busy}>تنظيف التكرارات</button>
           <button className={'emp-btn'} onClick={() => exportToExcel(false)}>تصدير Excel</button>
-          <button className={cx('emp-btn', 'emp-btnDanger')} onClick={() => setModal({ type: 'terminate' })}>إنهاء خدمة</button>
+          <button className={cx('emp-btn', 'emp-btnDanger')} onClick={() => setModal({ type: 'terminate' })}>تحويل / إيقاف تحت الإجراء</button>
           <button className={cx('emp-btn', 'emp-btnPrimary')} onClick={() => setModal({ type: 'add' })}>+ إضافة موظف</button>
         </div>
       </header>
@@ -1036,7 +1159,7 @@ export default function EmployeesPage() {
       )}
 
       <section className={'emp-toolbar'} aria-label="البحث والفلاتر">
-        <input className={cx('emp-input', 'emp-searchInput')} placeholder="بحث بالاسم أو الكود أو الإدارة" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <input className={cx('emp-input', 'emp-searchInput')} placeholder="بحث بالاسم أو الكود أو الإدارة أو سبب التحويل" value={search} onChange={(e) => setSearch(e.target.value)} />
         <input className={cx('emp-input', 'emp-shortInput')} list="deptFilter" placeholder="الإدارة" value={dept} onChange={(e) => setDept(e.target.value)} />
         <datalist id="deptFilter">{departments.map((d) => <option key={d} value={d} />)}</datalist>
         <input className={cx('emp-input', 'emp-shortInput')} list="companyFilter" placeholder="الشركة" value={company} onChange={(e) => setCompany(e.target.value)} />
@@ -1085,7 +1208,14 @@ export default function EmployeesPage() {
               </thead>
               <tbody>
                 {rows.map((e) => (
-                  <tr key={e.id ?? e.code} className={cx(e.isInactive && 'emp-rowInactive', selected.includes(e.code) && 'emp-rowSelected')}>
+                  <tr
+                    key={e.id ?? e.code}
+                    className={cx(
+                      e.isTransferHold && !e.isFinalInactive && 'emp-rowInactive',
+                      e.isFinalInactive && 'emp-rowFinalInactive',
+                      selected.includes(e.code) && 'emp-rowSelected'
+                    )}
+                  >
                     <td style={{ textAlign: 'center' }}>
                       <input type="checkbox" aria-label={`تحديد ${e.name}`} checked={selected.includes(e.code)} onChange={(ev) => toggleOne(e.code, ev.target.checked)} />
                     </td>
@@ -1095,7 +1225,7 @@ export default function EmployeesPage() {
                         <button className={cx('emp-btn', 'emp-btnSm')} onClick={() => setModal({ type: 'profile', emp: e })}>الملف</button>
                         <button className={cx('emp-btn', 'emp-btnSm')} onClick={() => setModal({ type: 'edit', emp: e })}>تعديل</button>
                         {e.isInactive && (
-                          <button className={cx('emp-btn', 'emp-btnSm', 'emp-btnSuccess')} onClick={() => setModal({ type: 'reactivate', emp: e })}>إعادة تفعيل</button>
+                          <button className={cx('emp-btn', 'emp-btnSm', 'emp-btnSuccess')} onClick={() => setModal({ type: 'reactivate', emp: e })}>إعادة للإدارة</button>
                         )}
                       </div>
                     </td>
@@ -1152,7 +1282,8 @@ function ProfileModal({ emp, onClose, onEdit }: { emp: Employee; onClose: () => 
     ['المدير المباشر', emp.manager || '—'],
     ['تاريخ التعيين', emp.hiringDate || '—'],
     ['نوع العقد', emp.contractType || '—'],
-    ['نهاية العقد', emp.contractEndDate || '—'],
+    ['نهاية العقد الفعلية', emp.contractEndDate || '—'],
+    ['حالة التحويل / السبب', emp.terminationReason ? `${emp.terminationReason} (${emp.terminationDate || '—'})` : 'فعال بالعمل'],
   ];
   return (
     <Modal title="الملف الوظيفي" onClose={onClose} width={640}>
@@ -1174,7 +1305,7 @@ function TerminateModal({ employees, busy, onClose, onSubmit }: {
 }) {
   const [query, setQuery] = useState('');
   const [picked, setPicked] = useState<Employee | null>(null);
-  const [reason, setReason] = useState<string>(TERMINATION_REASONS[2]);
+  const [reason, setReason] = useState<string>(TERMINATION_REASONS[0]);
   const [date, setDate] = useState(toISODate(new Date()));
 
   const results = useMemo(() => {
@@ -1188,8 +1319,12 @@ function TerminateModal({ employees, busy, onClose, onSubmit }: {
   const submit = (e: FormEvent) => { e.preventDefault(); if (picked) onSubmit(picked, reason, date); };
 
   return (
-    <Modal title="إنهاء خدمة / تحويل للانتظار" onClose={onClose}>
+    <Modal title="تحويل تحت الإجراء (مع الإبقاء على بيانات العقد)" onClose={onClose}>
       <form className={'emp-form'} onSubmit={submit}>
+        <div className={'emp-notice'}>
+          💡 سيتم نقل الموظف إلى <strong>«{TRANSFER_DEPARTMENT}»</strong> وتسجيل السبب، <strong>دون تغيير نوع عقده أو مسح تاريخ نهاية عقده</strong> لكي يظل ظاهراً معك في تنبيهات وكشوف التجديد إلى أن يُحسم قراره النهائي.
+        </div>
+
         <Field label="ابحث عن الموظف">
           <div style={{ position: 'relative' }}>
             <input className={'emp-input'} placeholder="الكود أو الاسم أو الإدارة" value={query} onChange={(e) => { setQuery(e.target.value); setPicked(null); }} />
@@ -1197,7 +1332,7 @@ function TerminateModal({ employees, busy, onClose, onSubmit }: {
               <div className={'emp-suggest'}>
                 {results.map((e) => (
                   <button type="button" key={e.code} className={'emp-suggestItem'} onClick={() => { setPicked(e); setQuery(`${e.code} - ${e.name}`); }}>
-                    <strong>[{e.code}]</strong> {e.name} <span className={'emp-muted'}>({e.department || 'بدون إدارة'})</span>
+                    <strong>[{e.code}]</strong> {e.name} <span className={'emp-muted'}>({e.department || 'بدون إدارة'} · نهاية العقد: {e.contractEndDate || 'دائم'})</span>
                   </button>
                 ))}
               </div>
@@ -1205,9 +1340,13 @@ function TerminateModal({ employees, busy, onClose, onSubmit }: {
           </div>
         </Field>
 
-        {picked && <div className={cx('emp-notice', 'emp-noticeDanger')}>الموظف المحدد: <strong>{picked.name}</strong> (كود {picked.code})</div>}
+        {picked && (
+          <div className={cx('emp-notice', 'emp-noticeDanger')}>
+            الموظف المحدد: <strong>{picked.name}</strong> (كود {picked.code}) — سيبقى عقده <strong>({picked.contractType || '—'})</strong> بتاريخ نهاية <strong>({picked.contractEndDate || 'دائم'})</strong> كما هو.
+          </div>
+        )}
 
-        <Field label="السبب">
+        <Field label="سبب التحويل / الإيقاف">
           <select className={'emp-select'} value={reason} onChange={(e) => setReason(e.target.value)}>
             {TERMINATION_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
           </select>
@@ -1219,7 +1358,7 @@ function TerminateModal({ employees, busy, onClose, onSubmit }: {
         <div className={'emp-modalFoot'}>
           <button type="button" className={'emp-btn'} onClick={onClose}>إلغاء</button>
           <button type="submit" className={cx('emp-btn', 'emp-btnDanger')} disabled={busy || !picked}>
-            {busy ? 'جاري الحفظ...' : 'تأكيد التحويل'}
+            {busy ? 'جاري الحفظ...' : 'تأكيد التحويل مع حفظ العقد'}
           </button>
         </div>
       </form>
@@ -1236,20 +1375,20 @@ function ReactivateModal({ emp, departments, companies, busy, onClose, onSubmit 
   const submit = (e: FormEvent) => { e.preventDefault(); onSubmit(emp, dept.trim(), company.trim()); };
 
   return (
-    <Modal title="إعادة تفعيل الموظف" onClose={onClose}>
+    <Modal title="إعادة الموظف لإدارته الفعالة" onClose={onClose}>
       <form className={'emp-form'} onSubmit={submit}>
-        <div className={'emp-notice'}>سيعود <strong>{emp.name}</strong> (كود {emp.code}) إلى القوة الفعالة.</div>
+        <div className={'emp-notice'}>سيعود <strong>{emp.name}</strong> (كود {emp.code}) إلى القوة الفعالة ويُزال سبب التحويل المؤقت.</div>
         <Field label="الإدارة التي سيعود إليها *">
           <input className={'emp-input'} required list="reactDepts" placeholder="اختر أو اكتب اسم الإدارة" value={dept} onChange={(e) => setDept(e.target.value)} />
           <datalist id="reactDepts">{departments.filter((d) => !d.includes('تحويلات')).map((d) => <option key={d} value={d} />)}</datalist>
         </Field>
         <Field label="الشركة">
           <input className={'emp-input'} list="reactCompanies" value={company} onChange={(e) => setCompany(e.target.value)} />
-          <datalist id="reactCompanies">{companies.map((c) => <option key={c} value={c} />)}</datalist>
         </Field>
+        <datalist id="reactCompanies">{companies.map((c) => <option key={c} value={c} />)}</datalist>
         <div className={'emp-modalFoot'}>
           <button type="button" className={'emp-btn'} onClick={onClose}>إلغاء</button>
-          <button type="submit" className={cx('emp-btn', 'emp-btnSuccess')} disabled={busy}>{busy ? 'جاري التحديث...' : 'تأكيد إعادة التفعيل'}</button>
+          <button type="submit" className={cx('emp-btn', 'emp-btnSuccess')} disabled={busy}>{busy ? 'جاري التحديث...' : 'تأكيد العودة للعمل'}</button>
         </div>
       </form>
     </Modal>
